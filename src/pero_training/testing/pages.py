@@ -4,7 +4,9 @@ Lines are rendered with :func:`~pero_training.testing.synthetic.render_line` and
 baselines with exact geometry: line column ``u`` lies at arc length ``u`` along the baseline and line row
 ``v`` on the baseline normal at distance ``v - baseline_row``. The inverse is analytic, independent of
 the cropper under test, so a correct rectification reproduces the rendered line. The PAGE XML gives each
-line's baseline, heights (``heights_v2``), polygon, transcription and, optionally, word polygons.
+line's baseline, heights (``heights_v2``), polygon, transcription and, optionally, word polygons and
+glyph polygons (one ``Glyph`` per rendered unit, i.e. a character with its combining marks, whose box
+spans the unit's exact ink columns).
 """
 
 from __future__ import annotations
@@ -60,6 +62,13 @@ def _points(points: np.ndarray) -> str:
     return " ".join(f"{round(float(x), 1)},{round(float(y), 1)}" for x, y in points)
 
 
+def _box(line: SyntheticLine, left: float, right: float) -> str:
+    """PAGE points of the page quadrilateral of line columns ``[left, right]`` from ascent to descent."""
+    upper, lower = line.baseline_row - line.ascent, line.baseline_row + line.descent
+    corners = [[left, upper], [right, upper], [right, lower], [left, lower]]
+    return _points(line.line_to_page(np.array(corners)))
+
+
 def render_page(
     texts: list[str],
     width: int = 900,
@@ -68,6 +77,7 @@ def render_page(
     font_size: int = 28,
     line_height: int = 40,
     margin: int = 40,
+    font_path: str | None = None,
 ) -> tuple[np.ndarray, list[SyntheticLine]]:
     """A white BGR page with one line per text; baselines are arcs of ``radius`` px with the centre below
     the line (None = straight)."""
@@ -75,10 +85,12 @@ def render_page(
         raise ValueError("radius must be positive (centre below the line) or None")
     height = margin * 2 + line_spacing * len(texts)
     page = np.full((height, width, 3), 255, dtype=np.uint8)
-    ascent, descent = load_font(font_size).getmetrics()
+    ascent, descent = load_font(font_size, font_path).getmetrics()
     lines = []
     for index, text in enumerate(texts):
-        record = render_line(text, f"l{index + 1:03d}", height=line_height, font_size=font_size)
+        record = render_line(
+            text, f"l{index + 1:03d}", height=line_height, font_size=font_size, font_path=font_path
+        )
         if margin + record.width > width:
             raise ValueError(f"line {text!r} does not fit the page width")
         line = SyntheticLine(
@@ -117,8 +129,11 @@ def page_xml(
     lines: list[SyntheticLine],
     words: bool = False,
     baseline_points: int = 12,
+    glyphs: bool = False,
 ) -> str:
-    """PAGE XML (2019 schema) describing ``lines`` of a page rendered by :func:`render_page`."""
+    """PAGE XML (2019 schema) describing ``lines`` of a page rendered by :func:`render_page`; ``glyphs``
+    adds ``Glyph`` elements to the words (and implies ``words``)."""
+    words = words or glyphs
     out = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<PcGts xmlns="{PAGE_NAMESPACE}">',
@@ -149,12 +164,15 @@ def page_xml(
                 start += len(token) + 1
                 if not word_spans:
                     continue
-                left, right = word_spans[0].x_start, word_spans[-1].x_end
-                upper, lower = line.baseline_row - line.ascent, line.baseline_row + line.descent
-                box = line.line_to_page(
-                    np.array([[left, upper], [right, upper], [right, lower], [left, lower]])
-                )
-                out.append(f'        <Word id="{line.line_id}-w{number}"><Coords points="{_points(box)}"/>')
+                word_id = f"{line.line_id}-w{number}"
+                word_box = _box(line, word_spans[0].x_start, word_spans[-1].x_end)
+                out.append(f'        <Word id="{word_id}"><Coords points="{word_box}"/>')
+                if glyphs:
+                    for index, span in enumerate(word_spans):
+                        unit = escape(text[span.text_start : span.text_end])
+                        glyph_box = _box(line, span.x_start, span.x_end)
+                        out.append(f'          <Glyph id="{word_id}-g{index}"><Coords points="{glyph_box}"/>')
+                        out.append(f"            <TextEquiv><Unicode>{unit}</Unicode></TextEquiv></Glyph>")
                 out.append(f"          <TextEquiv><Unicode>{escape(token)}</Unicode></TextEquiv></Word>")
         out.append(f"        <TextEquiv><Unicode>{escape(line.record.text)}</Unicode></TextEquiv>")
         out.append("      </TextLine>")
@@ -163,13 +181,19 @@ def page_xml(
 
 
 def write_page(
-    directory: Path, page_id: str, texts: list[str], words: bool = False, radius: float | None = None
+    directory: Path,
+    page_id: str,
+    texts: list[str],
+    words: bool = False,
+    radius: float | None = None,
+    glyphs: bool = False,
+    font_path: str | None = None,
 ) -> list[SyntheticLine]:
     """Write ``<page_id>.png`` and ``<page_id>.xml`` into ``directory``; returns the ground truth."""
-    page, lines = render_page(texts, radius=radius)
+    page, lines = render_page(texts, radius=radius, font_path=font_path)
     directory.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(directory / f"{page_id}.png"), page)
     (directory / f"{page_id}.xml").write_text(
-        page_xml(f"{page_id}.png", page, lines, words), encoding="utf-8"
+        page_xml(f"{page_id}.png", page, lines, words, glyphs=glyphs), encoding="utf-8"
     )
     return lines
