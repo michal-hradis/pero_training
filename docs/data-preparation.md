@@ -97,12 +97,42 @@ The transcription is the line's first `TextEquiv/Unicode`, stored unchanged. Lin
 `TextEquiv` (`no_text`) or with a whitespace-only transcription (`empty_text`, unless `--keep-empty`)
 are skipped.
 
-A line's `Word` elements become a `page_word` alignment (text ranges with crop x extents) only if they
-determine it unambiguously: every word has a polygon and a text, and the words, in document order, cover
-the transcription exactly (each starts at the next non-whitespace character; only whitespace between,
-before and after them), with monotonic x extents. Otherwise the words are ignored and counted under
-`notes.words_not_aligned`; words are never matched by searching the text, which could assign a repeated
-word to the wrong occurrence.
+### Word and glyph geometry
+
+PAGE `Word` and `Glyph` elements (`TextLine/Word/Glyph`) become an alignment of the record: raw-text
+ranges with their x extents in the crop. Polygons are mapped through the line's crop transform, so
+curved lines are handled exactly, and clipped to the crop; a polygon entirely outside the crop counts
+as unusable. Text is never matched by searching, which could assign a repeated word or glyph to the
+wrong occurrence; correspondence is sequential, in document order.
+
+- **Words** (`page_word`) are used only if they determine the alignment unambiguously:
+  - every word has a polygon and a text;
+  - the words, in document order, cover the transcription exactly: each starts at the next
+    non-whitespace character, and only whitespace lies between, before and after them;
+  - their x extents are monotonic.
+
+  Otherwise the words are ignored and counted under `notes.words_not_aligned`.
+- **Glyphs** (`page_glyph`) are anchored by their words, which must spell out the transcription as above.
+  A word without a text is spelled by its glyphs. The glyphs of each word must then spell out exactly
+  the word's text, in document order, each with a polygon and with monotonic x extents.
+  - A glyph may be several code points (a ligature, a base with combining marks): it becomes one span.
+  - Texts are compared decomposed (NFD), so composed glyph texts match a decomposed transcription and
+    vice versa. Offsets always refer to the raw transcription.
+  - Glyphs that split one raw character, such as `e` and U+0301 for a composed `é`, are merged into one
+    span.
+  - A word whose glyphs fail any check leaves its text uncovered. Glyph extents are never inferred from
+    word widths.
+- **Choice.** Sources are never mixed in one alignment:
+  1. `page_glyph` if every word has usable glyphs;
+  2. otherwise `page_word` if the words qualify;
+  3. otherwise a partial `page_glyph` alignment of the words whose glyphs are usable.
+
+  Lines with glyphs that do not get a complete glyph alignment are counted under
+  `notes.glyphs_incomplete`.
+
+Neither alignment covers the whitespace between words, so lines of several words are `partial`; window
+selection accepts such gaps (`Alignment.text_within(x0, x1, text)`). CTC alignments for lines without
+geometry come from `data align` ([alignment](alignment.md)).
 
 ## Splits and documents
 

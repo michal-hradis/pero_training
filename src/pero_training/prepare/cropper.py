@@ -15,14 +15,17 @@ training-time geometric augmentation; the plain crop in their centre is unchange
 
 from __future__ import annotations
 
+import itertools
+import unicodedata
 from dataclasses import dataclass
 
 import numpy as np
 
 from pero_training.config import CropConfig
 from pero_training.contracts import AlignedSpan, Alignment, AlignmentSource, AlignmentStatus
-from pero_training.prepare.page_xml import LineAnnotation
+from pero_training.prepare.page_xml import LineAnnotation, WordAnnotation
 from pero_training.prepare.transform import TRANSFORM_NAME, TRANSFORM_VERSION, CurvedLineTransform
+from pero_training.text.normalization import NormalizationPolicy, NormalizedText
 
 CROPPER_NAME = f"{TRANSFORM_NAME}@{TRANSFORM_VERSION}"
 assert CropConfig.model_fields["cropper"].default == CROPPER_NAME, "crop.cropper must name this cropper"
@@ -43,6 +46,9 @@ class CroppedLine:
     heights: tuple[float, float]
     heights_estimated: bool
     alignment: Alignment | None
+    #: None: the line has no glyphs; True: every word has usable glyphs (the alignment is ``page_glyph``);
+    #: False: glyphs exist but some or all of them could not be used.
+    glyphs_complete: bool | None = None
 
 
 def _extend(baseline: np.ndarray, length: float) -> np.ndarray:
@@ -124,7 +130,7 @@ class LineCropper:
 
     def crop(self, image: np.ndarray, line: LineAnnotation, text: str | None = None) -> CroppedLine:
         """Crop ``line`` from a BGR page ``image``. ``text`` (the line transcription) enables alignments
-        from PAGE word geometry when the words spell out the text."""
+        from PAGE glyph and word geometry when they spell out the text (:func:`page_alignment`)."""
         if line.baseline is None:
             raise CropError("no_baseline", "the line has no valid baseline")
         heights, estimated = line.heights, False
@@ -142,8 +148,25 @@ class LineCropper:
             raise CropError("bad_geometry", str(error)) from None
         if transform.width < self.config.min_width:
             raise CropError("too_narrow", f"crop width {transform.width} < {self.config.min_width}")
-        alignment = word_alignment(line, text, transform) if text else None
-        return CroppedLine(np.ascontiguousarray(crop), transform, heights, estimated, alignment)
+        alignment, glyphs_complete = page_alignment(line, text, transform) if text else (None, None)
+        return CroppedLine(
+            np.ascontiguousarray(crop), transform, heights, estimated, alignment, glyphs_complete
+        )
+
+
+def page_alignment(
+    line: LineAnnotation, text: str, transform: CurvedLineTransform
+) -> tuple[Alignment | None, bool | None]:
+    """The alignment a line's PAGE geometry gives, and whether its glyphs were complete (None: no
+    glyphs). Sources are never mixed: a ``page_glyph`` alignment if every word has usable glyphs, else
+    a ``page_word`` alignment if the words determine one, else a partial ``page_glyph`` alignment of the
+    words whose glyphs are usable, else None."""
+    has_glyphs = any(word.glyphs for word in line.words)
+    glyphs, complete = glyph_alignment(line, text, transform) if has_glyphs else (None, False)
+    if glyphs is not None and complete:
+        return glyphs, True
+    words = word_alignment(line, text, transform)
+    return (words if words is not None else glyphs), (False if has_glyphs else None)
 
 
 def word_alignment(line: LineAnnotation, text: str, transform: CurvedLineTransform) -> Alignment | None:
@@ -167,9 +190,10 @@ def word_alignment(line: LineAnnotation, text: str, transform: CurvedLineTransfo
         if not text.startswith(word.text, cursor):
             return None
         start, cursor = cursor, cursor + len(word.text)
-        u = transform.page_to_crop(word.polygon)[:, 0]
-        x_start = float(np.clip(u.min(), 0, transform.width))
-        x_end = float(np.clip(u.max(), 0, transform.width))
+        extent = _crop_extent(word.polygon, transform)
+        if extent is None:  # the word lies outside the crop
+            return None
+        x_start, x_end = extent
         if spans and x_start < spans[-1].x_start:
             return None
         spans.append(AlignedSpan(start, cursor, x_start, x_end))
@@ -178,3 +202,125 @@ def word_alignment(line: LineAnnotation, text: str, transform: CurvedLineTransfo
     covered = sum(s.text_end - s.text_start for s in spans)
     status = AlignmentStatus.ALIGNED if covered == len(text) else AlignmentStatus.PARTIAL
     return Alignment(AlignmentSource.PAGE_WORD, status, tuple(spans), provenance="page-xml-words")
+
+
+def _crop_extent(polygon: np.ndarray, transform: CurvedLineTransform) -> tuple[float, float] | None:
+    """The crop x extent of a page polygon, clipped to the crop; None if nothing of it is inside."""
+    u = transform.page_to_crop(polygon)[:, 0]
+    x_start = round(float(np.clip(u.min(), 0, transform.width)), 3)
+    x_end = round(float(np.clip(u.max(), 0, transform.width)), 3)
+    return (x_start, x_end) if x_end > x_start else None
+
+
+class _DecomposedText:
+    """``text`` decomposed (NFD) with, for every decomposed code point, the raw-text group it comes from
+    (the groups of :class:`NormalizedText`, which start at characters of combining class 0, so that NFD
+    of the text is the concatenation of NFD of its groups). Matching in NFD space accepts glyph
+    boundaries inside composed characters (glyphs ``e`` and U+0301 for a raw ``é``) and any composition
+    of glyph, word and line texts."""
+
+    def __init__(self, raw: str) -> None:
+        groups = NormalizedText.from_raw(raw, NormalizationPolicy.NFC).raw_starts
+        self.raw_starts = groups
+        pieces, owners = [], []
+        for group in range(len(groups) - 1):
+            piece = unicodedata.normalize("NFD", raw[groups[group] : groups[group + 1]])
+            pieces.append(piece)
+            owners.extend([group] * len(piece))
+        self.text = "".join(pieces)
+        self.owners = owners
+
+    def raw_span(self, start: int, end: int) -> tuple[int, int]:
+        """Raw range of decomposed ``[start, end)`` (non-empty), expanded to whole groups."""
+        return self.raw_starts[self.owners[start]], self.raw_starts[self.owners[end - 1] + 1]
+
+
+def glyph_alignment(
+    line: LineAnnotation, text: str, transform: CurvedLineTransform
+) -> tuple[Alignment | None, bool]:
+    """Alignment of PAGE glyphs to the crop, and whether every word's glyphs were usable.
+
+    Text correspondence is established without searching, in two levels, on decomposed (NFD) texts
+    (PAGE files differ in whether glyph, word and line texts are composed), mapped back to raw offsets:
+
+    * **Words** anchor the glyphs in the transcription as in :func:`word_alignment`: in document order,
+      each word (its text, or the concatenation of its glyph texts if it has none) starts at the next
+      non-whitespace character. If the words do not spell out the transcription, there is no alignment.
+    * **Glyphs** of a word must spell out exactly the word's text in document order, each with a polygon
+      that lies at least partly inside the crop, with monotonic x extents. A glyph may be several code
+      points (a ligature, a base with combining marks). Glyphs whose raw ranges cannot be separated
+      (e.g. glyphs ``e`` and U+0301 for a raw, composed ``é``) are merged into one span. A word whose
+      glyphs fail any check leaves its text uncovered (the others are kept: status ``partial``); glyph
+      boundaries are never inferred from word widths.
+
+    Whitespace between words is never covered, so a line of several words is ``partial``.
+    """
+    decomposed = _DecomposedText(text)
+    target = decomposed.text
+    spans: list[AlignedSpan] = []
+    complete = True
+    cursor = 0
+    for word in line.words:
+        word_text = word.text
+        if word_text is None and word.glyphs and all(g.text for g in word.glyphs):
+            word_text = "".join(g.text for g in word.glyphs if g.text)
+        if not word_text:
+            return None, False
+        word_text = unicodedata.normalize("NFD", word_text)
+        while cursor < len(target) and target[cursor].isspace():
+            cursor += 1
+        if not target.startswith(word_text, cursor):
+            return None, False
+        start, cursor = cursor, cursor + len(word_text)
+        word_spans = _word_glyph_spans(word, word_text, start, decomposed, transform)
+        if word_spans is None or (spans and word_spans[0].x_start < spans[-1].x_start):
+            complete = False
+            continue
+        spans.extend(word_spans)
+    if target[cursor:].strip() or not spans:
+        return None, False
+    covered = sum(s.text_end - s.text_start for s in spans)
+    status = AlignmentStatus.ALIGNED if covered == len(text) else AlignmentStatus.PARTIAL
+    return Alignment(AlignmentSource.PAGE_GLYPH, status, tuple(spans), provenance="page-xml-glyphs"), complete
+
+
+def _word_glyph_spans(
+    word: WordAnnotation,
+    word_text: str,
+    start: int,
+    decomposed: _DecomposedText,
+    transform: CurvedLineTransform,
+) -> list[AlignedSpan] | None:
+    """Spans of a word's glyphs (``word_text``, decomposed, starts at decomposed offset ``start``), or
+    None."""
+    if not word.glyphs:
+        return None
+    merged: list[list[float]] = []  # [raw_start, raw_end, x_start, x_end]
+    position = 0
+    for glyph in word.glyphs:
+        if glyph.polygon is None or not glyph.text:
+            return None
+        glyph_text = unicodedata.normalize("NFD", glyph.text)
+        if not word_text.startswith(glyph_text, position):
+            return None
+        raw_start, raw_end = decomposed.raw_span(start + position, start + position + len(glyph_text))
+        position += len(glyph_text)
+        extent = _crop_extent(glyph.polygon, transform)
+        if extent is None:
+            return None
+        if merged and raw_start < merged[-1][1]:  # not separable in the raw text
+            previous = merged[-1]
+            merged[-1] = [
+                previous[0],
+                max(previous[1], raw_end),
+                min(previous[2], extent[0]),
+                max(previous[3], extent[1]),
+            ]
+        else:
+            merged.append([raw_start, raw_end, extent[0], extent[1]])
+    if position != len(word_text):
+        return None
+    for previous, current in itertools.pairwise(merged):
+        if current[2] < previous[2]:
+            return None
+    return [AlignedSpan(int(a), int(b), x0, x1) for a, b, x0, x1 in merged]

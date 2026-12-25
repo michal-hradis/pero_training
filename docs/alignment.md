@@ -132,8 +132,10 @@ dataset.index.has_flags(IndexFlags.ALIGNED_SPANS)  # mask of the lines with usab
   transcription fails alone (`too_few_frames`). It also splits a batch into groups whose
   `[lines, frames, states]` tensors stay within a fixed budget.
 
-`Alignment.text_within(x_start, x_end)` returns the raw-text range shown completely by a crop interval:
-the text of the spans inside it, if that text has no gaps. This is the selection window cropping needs.
+`Alignment.text_within(x_start, x_end, text)` returns the raw-text range shown completely by a crop
+interval: the text of the spans inside it, if that text has no gaps. With the raw `text`, gaps of
+whitespace only are accepted, which PAGE word and glyph alignments need (they never cover the spaces
+between words). This is the selection window cropping needs.
 
 ## Measured results
 
@@ -169,5 +171,7 @@ Both measurements used the PERO universal CTC model (2025-03-19) on one RTX 4090
   between classes. This is an approximation that never makes the rest of the line infeasible, but
   wildcard positions are less reliable than others. Lines with many of them fail
   (`--max-unsupported`).
-- **PAGE geometry.** Glyph and word geometry from PAGE XML is a separate source (`page_word`, and
-  `page_glyph` in a follow-up). Sources are never mixed within one alignment.
+- **PAGE geometry.** Glyph and word geometry from PAGE XML are separate sources (`page_glyph`,
+  `page_word`), stored in the records at preparation
+  ([data preparation](data-preparation.md#word-and-glyph-geometry)). Sources are never mixed within one
+  alignment, and an alignment set replaces a line's PAGE alignment.

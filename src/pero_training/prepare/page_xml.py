@@ -2,7 +2,8 @@
 
 Only what line preparation needs is read: page image name and size, text lines in reading order with
 their baseline, polygon, heights (PERO's ``custom="heights_v2:[up,down]"``), transcription and optional
-word geometry. Problems that make a line unusable are reported per line, not raised for the page.
+word and glyph geometry (``TextLine/Word/Glyph``). Problems that make a line unusable are reported per
+line, not raised for the page.
 """
 
 from __future__ import annotations
@@ -21,12 +22,22 @@ class PageXmlError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class GlyphAnnotation:
+    """A PAGE ``Glyph`` of a word in document order; incomplete glyphs are kept, as words are."""
+
+    glyph_id: str
+    polygon: np.ndarray | None  # [N, 2] page points; None if missing or malformed
+    text: str | None  # None if the glyph has no TextEquiv; may be several code points
+
+
+@dataclass(frozen=True, slots=True)
 class WordAnnotation:
     """A PAGE ``Word`` in document order; incomplete words are kept so that the order stays complete."""
 
     word_id: str
     polygon: np.ndarray | None  # [N, 2] page points; None if missing or malformed
     text: str | None  # None if the word has no TextEquiv
+    glyphs: tuple[GlyphAnnotation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +184,15 @@ def parse_page_xml(source: str | Path | bytes) -> PageAnnotation:
     for region in regions:
         for line in _children(region, "TextLine"):
             words = [
-                WordAnnotation(word.get("id", ""), _points(_child(word, "Coords")), _text(word))
+                WordAnnotation(
+                    word.get("id", ""),
+                    _points(_child(word, "Coords")),
+                    _text(word),
+                    tuple(
+                        GlyphAnnotation(glyph.get("id", ""), _points(_child(glyph, "Coords")), _text(glyph))
+                        for glyph in _children(word, "Glyph")
+                    ),
+                )
                 for word in _children(line, "Word")
             ]
             lines.append(

@@ -199,6 +199,8 @@ def process_page(task: PageTask) -> UnitResult:
             result.notes["heights_estimated"] += 1
         if line.words and cropped.alignment is None:
             result.notes["words_not_aligned"] += 1
+        if cropped.glyphs_complete is False:
+            result.notes["glyphs_incomplete"] += 1
         transform = cropped.transform.to_params()
         transform["heights"] = list(cropped.heights)
         transform["heights_estimated"] = cropped.heights_estimated
